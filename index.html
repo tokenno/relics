@@ -476,12 +476,15 @@ console.log('Auth functions made global - ready for WebView');
 
 
   <div class="footer">
+    <a href="https://ihearcolors-online.netlify.app/pripol" class="footer-link secondary-btn">Privacy Policy</a>
+  </div>
+  <div class="footer">
     <a href="javascript:void(0)" onclick="loadHelpPage()" class="footer-link secondary-btn">Help</a>
 
   </div>
   <div class="footer">
 
-    <a href="https://ihearcolors-online.netlify.app/pripol" class="footer-link secondary-btn">ihearcolors.online</a>
+    <a href="https://ihearcolors-online.netlify.app" class="footer-link secondary-btn">ihearcolors-online.netlify.app</a>
   </div>
 </div>
 </div>
@@ -548,7 +551,7 @@ let autoPlaybackEnabled = true;
 //find local / global
 
 let relicSearchRange = 'local'; // 'local' or 'global'
-const GLOBAL_SEARCH_RADIUS = 700000; // 50km for global search
+const GLOBAL_SEARCH_RADIUS = 50000; // 50km for global search
 
 
     // Unlimited relics storage
@@ -561,6 +564,10 @@ const GLOBAL_SEARCH_RADIUS = 700000; // 50km for global search
 let cachedUserPosition = null;
 
 const locationCache = new Map();
+const safe = v => String(v ?? '').replace(/</g,'‹').replace(/>/g,'›').replace(/"/g,'”').replace(/'/g,'’').replace(/`/g,'‘');
+const cleanRelic = r => Object.assign(r, { title: safe(r.title), address: safe(r.address),
+    tags: Array.isArray(r.tags) ? r.tags.filter(t => /^[\p{L}\p{M}\p{N} -]{1,20}$/u.test(t)) : [] });
+const tempRelics = new Map();
 const DB_NAME = 'AudioRelicsDB';
 const STORE_NAME = 'relics';
 const MAX_RECORDING_TIME = 30 * 1000;
@@ -741,6 +748,7 @@ function initializeDropdowns() {
       const centerX = width / 2;
       const centerY = height / 2;
       const radius = Math.min(width, height) / 2 - 20;
+      if (radius <= 0) return; // radar is on a hidden tab
       
       // Clear canvas
       ctx.fillStyle = 'rgba(26, 26, 46, 0.3)';
@@ -806,7 +814,7 @@ function drawSoundNotes(ctx, centerX, centerY, radius) {
             relic.lat, relic.lng
         );
         
-        const angle = (bearing * Math.PI / 180);
+        const angle = ((bearing - 90) * Math.PI / 180);
         const x = centerX + Math.cos(angle) * radius * displayDistance;
         const y = centerY + Math.sin(angle) * radius * displayDistance;
         
@@ -876,13 +884,15 @@ function initializeMap() {
     
     // Initialize map
     map = L.map('map', {
-      attributionControl: false,
+      attributionControl: true,
       preferCanvas: true // Better performance
     }).setView(initialView, initialZoom);
+    addFollowControl();
     
     // Add tile layer with error handling
     const tileLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
+      attribution: '© OpenStreetMap contributors',
       errorTileUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', // Blank tile on error
       opacity: 0.7
     }).addTo(map);
@@ -1233,6 +1243,7 @@ function openDB() {
 }
 
 function saveRelic(relic) {
+    cleanRelic(relic);
     return new Promise((resolve, reject) => {
         if (!localDB) {
             reject(new Error('Local database not initialized'));
@@ -1279,7 +1290,7 @@ function saveRelic(relic) {
 
 async function loadRelics() {
     try {
-        relics = await getAllRelics();
+        relics = (await getAllRelics()).map(cleanRelic);
         relics.sort((a, b) => b.timestamp - a.timestamp);
         if (relics.length > 0) {
             nextRelicId = Math.max(...relics.map(r => r.id)) + 1;
@@ -1434,26 +1445,9 @@ function calculateExpiry(autoDeleteSetting) {
 
 // Run this periodically to clean up expired relics
 async function cleanupExpiredRelics() {
-    try {
-        const now = new Date();
-        const snapshot = await window.relicsCollection
-            .where('expiresAt', '<=', now)
-            .get();
-        
-        snapshot.forEach(async (doc) => {
-            console.log('🗑️ Deleting expired relic:', doc.id);
-            await window.relicsCollection.doc(doc.id).delete();
-        });
-        
-        if (snapshot.size > 0) {
-            console.log(`✅ Cleaned up ${snapshot.size} expired relics`);
-        }
-    } catch (error) {
-        console.error('Error cleaning expired relics:', error);
-    }
+    const expired = relics.filter(r => r.expiresAt && new Date(r.expiresAt) <= new Date());
+    for (const r of expired) await removeRelic(r.id);
 }
-
-// Run cleanup every hour
 setInterval(cleanupExpiredRelics, 60 * 60 * 1000);
 
 function showPrivacySelector() {
@@ -1661,6 +1655,33 @@ function showTagSelector() {
     
     document.body.appendChild(tagModal);
     
+    const options = tagModal.querySelector('#tagOptions');
+    options.style.cssText += 'max-height:45vh;overflow:auto;';
+    const addBox = tag => {
+      let box = [...options.querySelectorAll('input')].find(x => x.value === tag);
+      if (!box) {
+        const label = document.createElement('label');
+        label.style.cssText = 'display:block;margin:8px 0;cursor:pointer;';
+        box = Object.assign(document.createElement('input'), { type: 'checkbox', value: tag });
+        box.style.marginRight = '8px';
+        label.append(box, tag);
+        options.prepend(label);
+      }
+      return box;
+    };
+    getCustomTags().forEach(addBox);
+    const field = Object.assign(document.createElement('input'), { maxLength: 20, placeholder: 'Your own tag' });
+    const add = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Add tag' });
+    field.style.cssText = 'width:100%;box-sizing:border-box;padding:10px;margin-bottom:6px;';
+    add.style.cssText = 'padding:8px 14px;margin-bottom:12px;';
+    add.onclick = () => {
+      const tag = addCustomTag(field.value);
+      field.value = '';
+      if (tag) addBox(tag).checked = true;
+      else field.placeholder = 'Letters and numbers only';
+    };
+    options.after(field, add);
+
     document.getElementById('confirmTags').onclick = () => {
       const checkboxes = tagModal.querySelectorAll('input[type="checkbox"]:checked');
       checkboxes.forEach(cb => selectedTags.push(cb.value));
@@ -1675,19 +1696,11 @@ async function removeRelic(id) {
         const relic = relics.find(r => r.id === id);
         
         // ✅ DELETE FROM FIREBASE IF IT'S A PUBLIC RELIC WITH FIREBASE ID
-        if (relic && relic.isPublic && relic.firebaseDocId && currentUser) {
-            console.log('🗑️ Deleting public relic from Firebase:', relic.firebaseDocId);
-            
-            try {
-                await window.relicsCollection.doc(relic.firebaseDocId).delete();
-                console.log('✅ Successfully deleted from Firebase');
-            } catch (firebaseError) {
-                console.warn('⚠️ Could not delete from Firebase:', firebaseError.message);
-                // Continue with local deletion even if Firebase fails
-            }
+        if (relic && relic.firebaseDocId) {
+            if (!currentUser) { updateMessage('Sign in first, so the public copy can be deleted too', 'error'); return; }
+            try { await window.relicsCollection.doc(relic.firebaseDocId).delete(); }
+            catch (e) { updateMessage('Not deleted: the server copy could not be removed', 'error'); return; }
         }
-        
-        // Delete from local database
         await deleteRelic(id);
         
         // Remove from memory
@@ -1766,6 +1779,11 @@ async function toggleRelicPrivacy(id) {
     }
 
     const newPrivacy = !relic.isPublic;
+    if (!newPrivacy && relic.firebaseDocId) {
+        if (!currentUser) { updateMessage('Sign in first to remove the public copy', 'error'); return; }
+        try { await window.relicsCollection.doc(relic.firebaseDocId).delete(); relic.firebaseDocId = null; }
+        catch (e) { updateMessage('Still public: the server copy could not be removed', 'error'); return; }
+    }
     
     if (newPrivacy && !currentUser) {
         updateMessage('Please sign in to make relics public', 'error');
@@ -1976,6 +1994,9 @@ async function startRenamingRelic(id) {
         // Update the relic
         relic.title = trimmedTitle;
         await updateRelicInDB(relic);
+        if (relic.firebaseDocId && currentUser) {
+            await window.relicsCollection.doc(relic.firebaseDocId).update({ title: relic.title });
+        }
         
         // Update the title in the UI
         const titleElement = document.getElementById(`relic-title-${id}`);
@@ -1984,7 +2005,7 @@ async function startRenamingRelic(id) {
         }
         
         updateMessage(`Renamed to "${trimmedTitle}"`, 'success');
-        updateMapMarkerPopup(id, trimmedTitle);
+        updateMapMarkerPopup(id, relic.title);
         
     } catch (error) {
         console.error('Error renaming relic:', error);
@@ -1993,6 +2014,7 @@ async function startRenamingRelic(id) {
 }
 
 async function updateRelicInDB(updatedRelic) {
+    cleanRelic(updatedRelic);
     return new Promise((resolve, reject) => {
         if (!localDB) {
             reject(new Error('Database not available'));
@@ -2112,13 +2134,13 @@ function stopPlayback() {
     console.log('✅ Playback fully stopped');
 }
 
-async function playRelic(id) {
+async function playRelic(id, onDone) {
     console.log('playRelic called for id:', id, 'type:', typeof id);
     
     // FIX: Ensure id is treated consistently
     const relicId = String(id); // Convert to string for consistency
     
-    const relic = relics.find(r => String(r.id) === relicId);
+    const relic = tempRelics.get(relicId) || relics.find(r => String(r.id) === relicId);
     if (!relic) {
         updateMessage('Audio relic not found', 'error');
         return;
@@ -2173,12 +2195,14 @@ async function playRelic(id) {
         
         // When playback ends naturally
         source.onended = () => {
+            if (activeSound !== source) return;
             console.log('Playback ended naturally for id:', relicId);
             stopPlayback();
             showPlayButton(relicId);
             hideStopButton(relicId);
             updateMapMarkerPlaybackState(relicId, false);
             updateDebugStatus('Playback finished');
+            if (onDone) onDone();
         };
         
     } catch (error) {
@@ -2365,13 +2389,13 @@ function updateButtonToPlay(id) {
 
 
 function checkNearbyRelics() {
-      return;
     if (!currentPosition || relics.length === 0) return;
     
     let isNearAnyRelic = false;
     let newlyTriggeredRelics = [];
     
     relics.forEach(relic => {
+        if (typeof relic.lat !== 'number') return;
         // ✅ SOLUTION 1: Skip recently recorded relics entirely
         if (recentlyRecordedRelics.has(relic.id)) {
             return; // Skip this relic during cooldown period
@@ -2562,15 +2586,8 @@ function playNextInQueue() {
         // FIX: Ensure consistent ID handling
         const relicId = String(nextRelic.id);
         
-        playRelic(relicId).then(() => {
-            const played = playbackQueue.shift();
-            console.log('Playback completed:', played?.title || 'Unknown');
-            setTimeout(() => playNextInQueue(), 1500);
-        }).catch(error => {
-            console.error('Playback failed, skipping:', error);
-            playbackQueue.shift();
-            setTimeout(() => playNextInQueue(), 500);
-        });
+        const done = () => { playbackQueue.shift(); setTimeout(playNextInQueue, 1500); };
+        playRelic(relicId, done).then(ok => { if (!ok) done(); });
         
     } catch (error) {
         console.error('Queue system error:', error);
@@ -2678,68 +2695,25 @@ async function startRecording() {
     if (isRecording) return;
 
     try {
-        // FORCE GPS REFRESH BEFORE RECORDING
-        updateMessage('Getting GPS location...', 'success');
-        
-        const freshPosition = await new Promise((resolve, reject) => {
-            navigator.geolocation.getCurrentPosition(
-                (position) => {
-                    console.log('📍 Fresh GPS position acquired:', {
-                        lat: position.coords.latitude,
-                        lng: position.coords.longitude,
-                        accuracy: position.coords.accuracy + 'm',
-                        timestamp: new Date(position.timestamp).toLocaleTimeString()
-                    });
-                    resolve(position);
-                },
-                (error) => {
-                    console.log('❌ GPS refresh failed:', error);
-                    reject(error);
-                },
-                { 
-                    enableHighAccuracy: true,
-                    timeout: 10000,
-                    maximumAge: 0  // Force fresh position - NO CACHE
-                }
-            );
-        });
-
-        // Update currentPosition with the fresh GPS data
-        currentPosition = {
-            latitude: freshPosition.coords.latitude,
-            longitude: freshPosition.coords.longitude,
-            accuracy: freshPosition.coords.accuracy,
-            altitude: freshPosition.coords.altitude,
-            heading: freshPosition.coords.heading,
-            speed: freshPosition.coords.speed,
-            timestamp: freshPosition.timestamp
-        };
-
-        // CAPTURE GPS POSITION FOR RECORDING
-        const recordingStartPosition = { ...currentPosition }; // Create a copy
-        
-        console.log('🎯 Recording will use position:', {
-            lat: recordingStartPosition.latitude,
-            lng: recordingStartPosition.longitude,
-            accuracy: recordingStartPosition.accuracy + 'm'
-        });
-
-        if (!recordingStartPosition || !recordingStartPosition.latitude || !recordingStartPosition.longitude) {
-            updateMessage('GPS location unavailable. Cannot record.', 'error');
-            return;
-        }
-
-        // Check GPS accuracy
-        if (recordingStartPosition.accuracy > 50) {
-            updateMessage(`GPS accuracy low (${Math.round(recordingStartPosition.accuracy)}m). Recording anyway...`, 'warning');
-        } else {
-            updateMessage(`GPS accuracy good (${Math.round(recordingStartPosition.accuracy)}m)`, 'success');
-        }
+        // Record at once; a location fix must never block the microphone
+        const recent = currentPosition && Date.now() - currentPosition.timestamp < 120000;
+        let recordingStartPosition = recent ? { ...currentPosition } : null;
+        navigator.geolocation.getCurrentPosition(
+            p => {
+                currentPosition = { latitude: p.coords.latitude, longitude: p.coords.longitude,
+                    accuracy: p.coords.accuracy, timestamp: p.timestamp };
+                recordingStartPosition = { ...currentPosition };
+            },
+            e => console.log('No fresh fix:', e.message),
+            { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 }
+        );
+        updateMessage(recordingStartPosition ? 'Recording' : 'Recording, still looking for your location', 'success');
 
         const stream = await navigator.mediaDevices.getUserMedia({ 
             audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
+                echoCancellation: false,
+                autoGainControl: false,
+                noiseSuppression: false,
                 sampleRate: 44100,
                 channelCount: 1
             } 
@@ -2767,12 +2741,7 @@ async function startRecording() {
             const blob = new Blob(recordedChunks, { type: 'audio/webm' });
             
             // Restore the recording position before saving
-            currentPosition = recordingStartPosition;
-            
-            console.log('💾 Saving recording with position:', {
-                lat: currentPosition.latitude,
-                lng: currentPosition.longitude
-            });
+            currentPosition = recordingStartPosition; // null if no fix arrived
             
             const title = prompt('Name your Audio Relic:', 'My Recording');
             if (title !== null) {
@@ -2795,6 +2764,7 @@ async function startRecording() {
         startRecordingTimer();
         
         updateDebugStatus('Recording started with fresh GPS position');
+        return true;
         
     } catch (error) {
         console.error('❌ Recording startup error:', error);
@@ -2826,8 +2796,9 @@ async function startRecordingWithPosition(position) {
 
         const stream = await navigator.mediaDevices.getUserMedia({ 
             audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
+                echoCancellation: false,
+                autoGainControl: false,
+                noiseSuppression: false,
                 sampleRate: 44100,
                 channelCount: 1
             } 
@@ -3045,6 +3016,7 @@ function initAuth() {
         
         if (user) {
             currentUser = user;
+            cleanupExpiredRelics();
             showUserInfo(user);
             updateMessage(`Welcome back, ${user.email}!`, 'success');
             console.log('✅ User authenticated:', user.email);
@@ -3606,7 +3578,10 @@ async function loadNearbyRelicsFromFirebase() {
         let invalidRelics = 0;
         
         snapshot.forEach(doc => {
-            const relic = { id: doc.id, ...doc.data() };
+            const relic = cleanRelic({ id: doc.id, ...doc.data() });
+            if (!/^[A-Za-z0-9]{20}$/.test(doc.id)) return;
+            if (relic.expiresAt && relic.expiresAt.toDate() <= new Date()) return;
+            relic.userEmail = safe(relic.authorName || 'Anonymous listener');
             
             // Check if relic has valid coordinates
             if (relic.lat && relic.lng && 
@@ -3621,8 +3596,8 @@ async function loadNearbyRelicsFromFirebase() {
                         distance: Math.round(distance),
                         // Ensure all required fields exist
                         title: relic.title || 'Untitled Relic',
-                        userEmail: relic.userEmail || 'Unknown User',
-                        likesCount: relic.likesCount || 0,
+                        userEmail: relic.userEmail,
+                        likesCount: Number(relic.likesCount) || 0,
                         createdAt: relic.createdAt || { seconds: Date.now() / 1000 }
                     });
                 } else {
@@ -3948,11 +3923,9 @@ async function likeRelic(relicId) {
             
         } else {
             // Like - add the like
-            await window.likesCollection.add({
+            await window.likesCollection.doc(`${currentUser.uid}_${relicId}`).set({
                 userId: currentUser.uid,
                 relicId: relicId,
-                userEmail: currentUser.email,
-                relicTitle: relicData.title,
                 createdAt: firebase.firestore.FieldValue.serverTimestamp()
             });
             updateMessage('Relic liked!', 'success');
@@ -4098,7 +4071,7 @@ function buildNearbyRelicsPanel(relicsWithLikes) {
             }
             
             const isCurrentlyPlaying = currentlyPlayingId === `firebase-${relic.id}`;
-            const isOwnRelic = currentUser && relic.userEmail === currentUser.email;
+            const isOwnRelic = currentUser && relic.userId === currentUser.uid;
             const hasLiked = relic.hasLiked || false;
             const likeButtonClass = hasLiked ? 'liked' : '';
             const likeButtonText = hasLiked ? '❤️' : '❤';
@@ -4160,7 +4133,7 @@ function debugRelicGPSIssues() {
             isZero: relic.lat === 0 && relic.lng === 0,
             isNearZero: Math.abs(relic.lat) < 0.001 && Math.abs(relic.lng) < 0.001,
             userEmail: relic.userEmail,
-            isYours: currentUser && relic.userEmail === currentUser.email
+            isYours: currentUser && relic.userId === currentUser.uid
         });
         
         if (relic.lat && relic.lng && currentPosition) {
@@ -4183,6 +4156,7 @@ function debugRelicGPSIssues() {
 }
 
 function showAllPublicRelicsOnMap() {
+    setFollowMe(false);
     console.log('🗺️ Showing all public relics on map');
     
     // Close the nearby relics panel
@@ -4496,7 +4470,7 @@ async function playNearbyRelic(relicId) {
       timestamp: relic.createdAt?.seconds * 1000 || Date.now()
     };
     
-    relics.unshift(tempRelic);
+    tempRelics.set(tempRelic.id, tempRelic);
     playRelic(tempRelic.id);
     
     updateMessage(`Playing "${relic.title}" by ${relic.userEmail}`, 'success');
@@ -4573,6 +4547,7 @@ async function uploadRelicToFirebase(relicData, audioBlob) {
     if (!currentUser || !socialMode) return null;
     
     try {
+        if (typeof relicData.lat !== 'number') { updateMessage('A relic needs a location to be shared', 'warning'); return null; }
         console.log('🚀 Uploading to Firestore with position:', {
             lat: relicData.lat,
             lng: relicData.lng
@@ -4582,14 +4557,15 @@ async function uploadRelicToFirebase(relicData, audioBlob) {
         
         const relicDoc = {
             userId: currentUser.uid,
-            userEmail: currentUser.email,
-            title: relicData.title,
+            authorName: (currentUser.displayName || 'Anonymous listener').slice(0, 60),
+            title: relicData.title.slice(0, 100),
             audioData: base64Audio,
             audioType: 'audio/webm',
             lat: relicData.lat,  // Use the relic's recorded position
             lng: relicData.lng,  // Use the relic's recorded position
-            address: relicData.address,
+            address: String(relicData.address || '').slice(0, 200),
             tags: relicData.tags || [],
+            expiresAt: relicData.expiresAt || null,
             isPublic: true,
             likesCount: 0,
             createdAt: firebase.firestore.FieldValue.serverTimestamp(),
@@ -4718,6 +4694,8 @@ async function playFirebaseRelic(relicId) {
         }
         
         const relic = doc.data();
+        relic.title = safe(relic.title);
+        relic.userEmail = safe(relic.authorName || 'Anonymous listener');
         console.log('✅ Relic found:', relic.title);
         console.log('🔍 Audio data exists:', !!relic.audioData);
 
@@ -4742,7 +4720,7 @@ async function playFirebaseRelic(relicId) {
         };
 
         // Add to local relics for playback
-        relics.unshift(tempRelic);
+        tempRelics.set(tempRelic.id, tempRelic);
         
         // Update button to Stop state BEFORE starting playback
         console.log('🔄 Updating button to Stop state');
@@ -4967,8 +4945,8 @@ function initializeGPS() {
             console.log('GPS watch error:', watchError);
         },
         { 
-            enableHighAccuracy: false,
-            timeout: 10000,
+            enableHighAccuracy: true,
+            timeout: 30000,
             maximumAge: 30000,
             distanceFilter: 10
         }
@@ -5006,6 +4984,7 @@ function handleNewPosition(position) {
         updateGPSStatus(`Location: ${currentPosition.latitude.toFixed(4)}, ${currentPosition.longitude.toFixed(4)} (Accuracy: ${accuracy})`);
         
         updateUserPositionOnMap();
+        checkNearbyRelics();
      
         
         // Reset retry count on successful position
@@ -5047,6 +5026,39 @@ function isValidPosition(position) {
 
 let isViewingSpecificRelic = false;
 let viewingRelicId = null;
+
+let followMe = true;
+let followButton = null;
+
+function setFollowMe(on) {
+    followMe = on;
+    if (followButton) followButton.textContent = on ? '◎ Following me' : '◎ Follow me';
+}
+
+function addFollowControl() {
+    const control = L.control({ position: 'topright' });
+    control.onAdd = () => {
+        followButton = L.DomUtil.create('button', 'follow-me-btn');
+        followButton.type = 'button';
+        followButton.style.cssText = 'background:#1f2933;color:#fff;border:2px solid #FFD166;border-radius:8px;padding:10px 12px;font-weight:bold;';
+        L.DomEvent.disableClickPropagation(followButton);
+        followButton.addEventListener('click', () => {
+            setFollowMe(!followMe);
+            if (followMe && currentPosition) {
+                isViewingSpecificRelic = false;
+                map.setView([currentPosition.latitude, currentPosition.longitude], map.getZoom());
+            }
+        });
+        setFollowMe(followMe);
+        return followButton;
+    };
+    control.addTo(map);
+
+    // Any touch or scroll on the map itself unlocks it
+    const unlock = e => { if (!e.target.closest('.follow-me-btn')) setFollowMe(false); };
+    ['pointerdown', 'touchstart', 'wheel'].forEach(type =>
+        map.getContainer().addEventListener(type, unlock, { passive: true }));
+}
 
 function updateUserPositionOnMap() {
     if (!currentPosition || !map || typeof L === 'undefined') return;
@@ -5123,7 +5135,7 @@ function updateUserPositionOnMap() {
     );
     
     // If user is more than 500m from current map center, center on them
-    if (distanceToCenter > 500) {
+    if (followMe && distanceToCenter > 500) {
         map.setView([currentPosition.latitude, currentPosition.longitude], map.getZoom());
     }
     
@@ -5495,9 +5507,6 @@ function resetInactivityTimer() {
 }
 
 // Add event listeners for user activity
-document.addEventListener('mousemove', resetInactivityTimer);
-document.addEventListener('keypress', resetInactivityTimer);
-document.addEventListener('click', resetInactivityTimer);
 
 // Reset all recordings and clear database
 async function resetAllRecordings() {
@@ -5506,7 +5515,7 @@ async function resetAllRecordings() {
         return;
     }
     
-    if (confirm('Are you sure you want to delete ALL audio relics? This cannot be undone!')) {
+    if (confirm('Are you sure you want to delete ALL audio relics from this phone? Public copies stay on the server. This cannot be undone!')) {
         try {
             // Stop any currently playing audio
             if (activeSound) {
@@ -6337,5 +6346,39 @@ function closeNearbyPanelFunc() {
     initialize();
 </script>
 
+<script>
+function getCustomTags() {
+  try { return JSON.parse(localStorage.getItem('customTags')) || []; } catch (e) { return []; }
+}
+
+function addCustomTag(raw) {
+  const tag = raw.trim().toLowerCase().replace(/\s+/g, ' ').normalize('NFC');
+  if (!/^[\p{L}\p{M}\p{N} -]{1,20}$/u.test(tag)) return null;
+  const list = getCustomTags();
+  if (!list.includes(tag)) {
+    try { localStorage.setItem('customTags', JSON.stringify([...list, tag])); } catch (e) {}
+  }
+  addFilterButton(tag);
+  return tag;
+}
+
+function addFilterButton(tag) {
+  const bar = document.getElementById('tagsFilter');
+  if (!bar || [...bar.querySelectorAll('[data-tag]')].some(b => b.dataset.tag === tag)) return;
+  const b = Object.assign(document.createElement('button'), { type: 'button', className: 'tag-filter-btn', textContent: tag });
+  b.dataset.tag = tag;
+  b.onclick = () => filterRelicsByTag(tag);
+  bar.appendChild(b);
+}
+
+window.addEventListener('load', () => {
+  getCustomTags().forEach(addFilterButton);
+  document.getElementById('tagsFilter')?.addEventListener('click', e => {
+    const hit = e.target.closest('[data-tag]');
+    if (hit) e.currentTarget.querySelectorAll('[data-tag]').forEach(b => b.classList.toggle('active', b === hit));
+  });
+});
+
+</script>
 </body>
 </html>
