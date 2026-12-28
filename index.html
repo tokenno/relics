@@ -346,7 +346,17 @@ console.log('Auth functions made global - ready for WebView');
             <span class="icon">📍</span>
             Range: Local (Range Slider)
         </button>
+        <button id="liveLocationBtn" class="secondary-btn">
+            <span class="icon">📡</span>
+            Live Location
+        </button>
     </div>
+</div>
+
+<!-- Live Location Panel -->
+<div id="liveLocationPanel" class="nearby-panel" style="display: none;">
+    <div id="liveLocationContent" class="nearby-list"></div>
+    <button id="closeLiveLocationPanel" class="close-btn">✕</button>
 </div>
 
 <!-- Nearby Relics Panel -->
@@ -544,6 +554,10 @@ let accuracyCircle = null;
 let socialMode = false;
 let nearbyRelics = [];
 let currentUser = null;
+
+// Live location sharing (consent-based: sharer designates a follower by email)
+let liveShareState = { active: false, shareIds: [], writeTimer: null, expiryTimer: null };
+let liveWatchState = { sharerUid: null, sharerEmail: null, unsubscribe: null, marker: null };
 
 let recordingStartTime = 0;
 let autoPlaybackEnabled = true;
@@ -3021,6 +3035,8 @@ function initAuth() {
             updateMessage(`Welcome back, ${user.email}!`, 'success');
             console.log('✅ User authenticated:', user.email);
         } else {
+            stopLiveSharing();
+            stopWatchingLiveLocation();
             currentUser = null;
             hideUserInfo();
             
@@ -3494,6 +3510,7 @@ document.addEventListener('DOMContentLoaded', function() {
     console.log('DOM loaded, initializing auth...');
     initializeAuthListeners();
      initializeSocialControls();
+     initializeLiveLocationControls();
 });
 
 
@@ -6081,6 +6098,256 @@ function updateSocialModeButton() {
         }
     }
 }
+
+// ==================== LIVE LOCATION SHARING (consent-based) ====================
+// A user (sharer) designates exactly one follower by email. While the share is
+// active and unexpired, the sharer's app writes their live GPS position to
+// liveLocations/{sharerUid}; only the designated follower (matched by their
+// auth email) can read it. Firestore rules enforce all of this server-side.
+
+const LIVE_SHARE_MAX_HOURS = 24;
+const LIVE_LOCATION_WRITE_INTERVAL_MS = 10000;
+
+function liveSharesRef() { return window.firebaseDB.collection('liveShares'); }
+function liveLocationsRef() { return window.firebaseDB.collection('liveLocations'); }
+
+function liveShareDocId(sharerUid, followerEmail) {
+    return sharerUid + '_' + followerEmail.trim().toLowerCase();
+}
+
+function initializeLiveLocationControls() {
+    const btn = document.getElementById('liveLocationBtn');
+    if (btn) btn.addEventListener('click', openLiveLocationPanel);
+    const closeBtn = document.getElementById('closeLiveLocationPanel');
+    if (closeBtn) closeBtn.addEventListener('click', closeLiveLocationPanel);
+}
+
+function openLiveLocationPanel() {
+    if (!currentUser) {
+        updateMessage('Please sign in to share or follow live locations', 'error');
+        showAuthModal(false);
+        return;
+    }
+    renderLiveLocationPanel();
+    document.getElementById('liveLocationPanel').style.display = 'block';
+}
+
+function closeLiveLocationPanel() {
+    document.getElementById('liveLocationPanel').style.display = 'none';
+}
+
+async function renderLiveLocationPanel() {
+    const container = document.getElementById('liveLocationContent');
+    if (!container) return;
+    const email = currentUser.email || '';
+    const now = Date.now();
+    const activeShares = liveShareState.shareIds.filter(id => id.endsWith('_' + email) === false);
+    
+    let outgoingHtml = '';
+    try {
+        const snap = await liveSharesRef().where('sharerUid', '==', currentUser.uid).get();
+        const rows = [];
+        snap.forEach(d => {
+            const s = d.data();
+            const expired = s.expiresAt && s.expiresAt.toDate() <= new Date(now);
+            rows.push(`<div class="relic-item" style="padding:8px;">
+                <div class="relic-info"><div class="relic-title">${s.followerEmail}</div>
+                <div class="relic-details"><span class="relic-time">${expired ? 'expired' : 'expires ' + s.expiresAt.toDate().toLocaleString()}</span></div></div>
+                <div class="relic-actions"><button class="relic-btn" data-revoke="${d.id}" title="Revoke">🚫</button></div>
+            </div>`);
+        });
+        outgoingHtml = rows.join('') || '<div class="empty-state">Not sharing with anyone.</div>';
+    } catch (e) {
+        outgoingHtml = '<div class="empty-state">Could not load shares: ' + e.message + '</div>';
+    }
+    
+    let incomingHtml = '';
+    try {
+        const snap = await liveSharesRef().where('followerEmail', '==', email).get();
+        const rows = [];
+        snap.forEach(d => {
+            const s = d.data();
+            const expired = s.expiresAt && s.expiresAt.toDate() <= new Date(now);
+            const watching = liveWatchState.sharerUid === s.sharerUid;
+            rows.push(`<div class="relic-item" style="padding:8px;">
+                <div class="relic-info"><div class="relic-title">${s.sharerUid.slice(0, 8)}…</div>
+                <div class="relic-details"><span class="relic-time">${expired ? 'expired' : 'expires ' + s.expiresAt.toDate().toLocaleString()}</span></div></div>
+                <div class="relic-actions">
+                    ${expired ? '' : `<button class="relic-btn" data-watch="${s.sharerUid}" title="${watching ? 'Stop watching' : 'Watch live location'}">${watching ? '👁️‍🗨️' : '📡'}</button>`}
+                    <button class="relic-btn" data-unfollow="${d.id}" title="Remove">🚫</button>
+                </div>
+            </div>`);
+        });
+        incomingHtml = rows.join('') || '<div class="empty-state">Nobody is sharing their live location with you.</div>';
+    } catch (e) {
+        incomingHtml = '<div class="empty-state">Could not load incoming shares: ' + e.message + '</div>';
+    }
+    
+    container.innerHTML = `
+        <h3 style="color: var(--primary); padding: 8px;">Share my live location</h3>
+        <div style="padding: 0 8px 8px;">
+            <input type="email" id="liveShareEmail" placeholder="Friend's email" class="auth-input" style="width: 100%; box-sizing: border-box; margin-bottom: 6px;">
+            <select id="liveShareDuration" class="auth-input" style="width: 100%; box-sizing: border-box; margin-bottom: 6px;">
+                <option value="1">1 hour</option>
+                <option value="4">4 hours</option>
+                <option value="8">8 hours</option>
+                <option value="24">24 hours</option>
+            </select>
+            <button id="liveShareStartBtn" class="primary-btn" style="width: 100%;">Start sharing</button>
+            <button id="liveShareStopBtn" class="secondary-btn" style="width: 100%; margin-top: 6px; display: ${liveShareState.active ? 'block' : 'none'};">Stop sharing</button>
+            ${liveShareState.active ? '<div id="liveShareStatus" class="relic-details" style="padding-top:6px;">Sharing active</div>' : ''}
+        </div>
+        <h3 style="color: var(--primary); padding: 8px;">My outgoing shares</h3>
+        <div style="padding: 0 8px;">${outgoingHtml}</div>
+        <h3 style="color: var(--primary); padding: 8px;">Sharing with me</h3>
+        <div style="padding: 0 8px 8px;">${incomingHtml}</div>
+    `;
+    
+    const startBtn = document.getElementById('liveShareStartBtn');
+    if (startBtn) startBtn.addEventListener('click', startLiveSharing);
+    const stopBtn = document.getElementById('liveShareStopBtn');
+    if (stopBtn) stopBtn.addEventListener('click', stopLiveSharing);
+    container.querySelectorAll('[data-revoke]').forEach(b => b.addEventListener('click', () => revokeLiveShare(b.getAttribute('data-revoke'))));
+    container.querySelectorAll('[data-unfollow]').forEach(b => b.addEventListener('click', () => revokeLiveShare(b.getAttribute('data-unfollow'))));
+    container.querySelectorAll('[data-watch]').forEach(b => b.addEventListener('click', () => {
+        const uid = b.getAttribute('data-watch');
+        if (liveWatchState.sharerUid === uid) stopWatchingLiveLocation(); else watchLiveLocation(uid);
+    }));
+}
+
+async function startLiveSharing() {
+    if (!currentUser) { updateMessage('Sign in first', 'error'); return; }
+    if (!currentPosition) { updateMessage('Need GPS location to share', 'error'); return; }
+    const emailInput = document.getElementById('liveShareEmail');
+    const durSelect = document.getElementById('liveShareDuration');
+    const followerEmail = (emailInput.value || '').trim().toLowerCase();
+    const hours = parseInt(durSelect.value, 10);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(followerEmail)) { updateMessage('Enter a valid friend email', 'error'); return; }
+    if (followerEmail === (currentUser.email || '').toLowerCase()) { updateMessage('You cannot share with yourself', 'warning'); return; }
+    if (!hours || hours < 1 || hours > LIVE_SHARE_MAX_HOURS) { updateMessage('Invalid duration', 'error'); return; }
+    
+    const expiresAt = firebase.firestore.Timestamp.fromDate(new Date(Date.now() + hours * 3600 * 1000));
+    const shareId = liveShareDocId(currentUser.uid, followerEmail);
+    try {
+        await liveSharesRef().doc(shareId).set({
+            sharerUid: currentUser.uid,
+            followerEmail: followerEmail,
+            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+            expiresAt: expiresAt
+        });
+        liveShareState.active = true;
+        liveShareState.shareIds.push(shareId);
+        await writeLiveLocation(expiresAt);
+        liveShareState.writeTimer = setInterval(() => writeLiveLocation(expiresAt), LIVE_LOCATION_WRITE_INTERVAL_MS);
+        liveShareState.expiryTimer = setTimeout(() => stopLiveSharing(), hours * 3600 * 1000);
+        updateMessage(`📡 Sharing live location with ${followerEmail} for ${hours}h`, 'success');
+        renderLiveLocationPanel();
+    } catch (e) {
+        console.error('Live share error:', e);
+        updateMessage('Failed to start sharing: ' + e.message, 'error');
+    }
+}
+
+async function writeLiveLocation(expiresAt) {
+    if (!currentUser || !currentPosition) return;
+    try {
+        await liveLocationsRef().doc(currentUser.uid).set({
+            lat: currentPosition.latitude,
+            lng: currentPosition.longitude,
+            accuracy: currentPosition.accuracy || 0,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+            expiresAt: expiresAt
+        }, { merge: true });
+    } catch (e) {
+        console.error('Live location write failed:', e);
+    }
+}
+
+async function stopLiveSharing() {
+    if (liveShareState.writeTimer) { clearInterval(liveShareState.writeTimer); liveShareState.writeTimer = null; }
+    if (liveShareState.expiryTimer) { clearTimeout(liveShareState.expiryTimer); liveShareState.expiryTimer = null; }
+    if (currentUser) {
+        try { await liveLocationsRef().doc(currentUser.uid).delete(); } catch (e) { console.error('liveLocations delete failed:', e); }
+        const ids = liveShareState.shareIds.slice();
+        for (const id of ids) {
+            try { await liveSharesRef().doc(id).delete(); } catch (e) { console.error('liveShares delete failed:', e); }
+        }
+    }
+    liveShareState.active = false;
+    liveShareState.shareIds = [];
+    updateMessage('📡 Live location sharing stopped', 'warning');
+    const panel = document.getElementById('liveLocationPanel');
+    if (panel && panel.style.display === 'block') renderLiveLocationPanel();
+}
+
+async function revokeLiveShare(shareId) {
+    try {
+        await liveSharesRef().doc(shareId).delete();
+        liveShareState.shareIds = liveShareState.shareIds.filter(id => id !== shareId);
+        updateMessage('Share revoked', 'success');
+        renderLiveLocationPanel();
+    } catch (e) {
+        updateMessage('Could not revoke share: ' + e.message, 'error');
+    }
+}
+
+function watchLiveLocation(sharerUid) {
+    if (!currentUser) { updateMessage('Sign in first', 'error'); return; }
+    stopWatchingLiveLocation();
+    liveWatchState.sharerUid = sharerUid;
+    liveWatchState.unsubscribe = liveLocationsRef().doc(sharerUid).onSnapshot((doc) => {
+        if (!doc.exists) {
+            updateMessage('That user is no longer sharing', 'warning');
+            removeLiveWatchMarker();
+            return;
+        }
+        const d = doc.data();
+        if (d.expiresAt && d.expiresAt.toDate() <= new Date()) {
+            updateMessage('That share has expired', 'warning');
+            removeLiveWatchMarker();
+            return;
+        }
+        showLiveWatchMarker(d);
+    }, (err) => {
+        console.error('Live location listener error:', err);
+        updateMessage('Cannot watch live location: ' + err.message, 'error');
+    });
+    updateMessage('📡 Watching live location…', 'success');
+    renderLiveLocationPanel();
+}
+
+function stopWatchingLiveLocation() {
+    if (liveWatchState.unsubscribe) { liveWatchState.unsubscribe(); liveWatchState.unsubscribe = null; }
+    liveWatchState.sharerUid = null;
+    liveWatchState.sharerEmail = null;
+    removeLiveWatchMarker();
+}
+
+function removeLiveWatchMarker() {
+    if (liveWatchState.marker && map) { map.removeLayer(liveWatchState.marker); }
+    liveWatchState.marker = null;
+}
+
+function showLiveWatchMarker(d) {
+    if (typeof L === 'undefined' || !map) return;
+    if (liveWatchState.marker) map.removeLayer(liveWatchState.marker);
+    liveWatchState.marker = L.circleMarker([d.lat, d.lng], {
+        color: '#4dd0e1',
+        fillColor: '#4dd0e1',
+        fillOpacity: 0.9,
+        radius: 9,
+        weight: 2
+    }).addTo(map);
+    let status = `📡 Live: ${d.lat.toFixed(4)}, ${d.lng.toFixed(4)}`;
+    if (currentPosition) {
+        const dist = getDistance(currentPosition.latitude, currentPosition.longitude, d.lat, d.lng);
+        const bearing = getBearing(currentPosition.latitude, currentPosition.longitude, d.lat, d.lng);
+        status += ` — ${dist < 1000 ? Math.round(dist) + 'm' : (dist / 1000).toFixed(1) + 'km'} away, bearing ${Math.round(bearing)}°`;
+    }
+    updatePlaybackStatus(status);
+    liveWatchState.marker.bindPopup(status).openPopup();
+}
+// ==================== END LIVE LOCATION SHARING ====================
 
 function checkFirebaseStatus() {
     console.log('=== FIREBASE STATUS CHECK ===');
